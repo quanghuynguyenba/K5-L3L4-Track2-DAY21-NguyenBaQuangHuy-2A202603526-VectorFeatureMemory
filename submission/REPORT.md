@@ -1,8 +1,8 @@
 # Báo cáo Lab 21: tra giao dịch tương tự trong luồng phê duyệt thẻ
 
-Họ tên: _(điền)_ · MSSV: _(điền)_ · Mã học viên (`--team`): _(điền)_
+Họ tên: _Nguyễn Bá Quang Huy_ · MSSV: _2A202603526_ · Mã học viên (`--T121`): _2A202603526_
 
-Máy đo: CPU _(điền)_, số lõi _(điền)_, RAM _(điền)_, hệ điều hành _(điền)_, compose dùng (`compose.yaml` hay thêm `compose.small.yaml`): _(điền)_
+Máy đo: CPU _AMD Ryzen 5 5600H with Radeon Graphics_, số lõi _Lõi vật lý: 6; luồng logic: 12_, RAM _RAM: 15.9 GB_, hệ điều hành _Microsoft Windows 11 Pro 10.0.26300_, compose dùng (`compose.yaml` hay thêm `compose.small.yaml`): _compose.yaml_
 
 Quy ước: mọi con số phải có trong `results/`. Ghi đường dẫn tệp và dòng (hoặc tham số) sau mỗi số. 3–5 trang, memo Phần E tối đa 1 trang.
 
@@ -12,82 +12,145 @@ Quy ước: mọi con số phải có trong `results/`. Ghi đường dẫn tệ
 
 | Bước trong luồng phê duyệt | Ước lượng (ms) | Lý do |
 |---|---:|---|
-| _(điền)_ | _(điền)_ | _(điền)_ |
-| Tra vector | ≤ 25 (p99) | _(điền)_ |
+| Mạng, TLS & API Gateway | 8 | Thiết lập/giải mã TLS, kiểm tra xác thực kênh gọi và định tuyến gói tin ISO 8583 / HTTP (ước lượng kiến trúc). |
+| Xác thực, giải mã thông tin thẻ & kiểm tra toàn vẹn | 7 | Giải mã PAN/token, kiểm tra chữ ký/MAC và hợp lệ định dạng thông điệp (ước lượng kiến trúc). |
+| Rule engine (hạn mức, thẻ khoá, velocity rules) | 18 | Truy vấn trạng thái thẻ, số dư/hạn mức ngày và bộ đếm velocity trên cache/DB giao dịch nóng (ước lượng kiến trúc). |
+| Tính feature & mô hình ML chấm điểm gian lận | 22 | Tổng hợp đặc trưng hành vi gần nhất của chủ thẻ từ feature store và chạy suy luận mô hình ML chính (ước lượng kiến trúc). |
+| Tra vector | ≤ 25 (p99) | Tra cứu top-$k$ giao dịch tương tự; phần ngân sách còn lại sau các bước cố định (~70 ms) và dự phòng (~5–10 ms) chỉ cho phép tối đa `25 ms` (p99) để tổng toàn luồng nằm gọn trong ~100 ms (nếu vượt sẽ bị đẩy sang giám sát bất đồng bộ). Đối chiếu thực đo: `p99 = 11.184 ms` ở exact search (`results/fraud.csv`, dòng 3, `index=none`) và `p99 = 3.69–14.75 ms` với `pg-hnsw` (`ef_search=40`, `conc=1..16`, `results/ramp.csv`, dòng 8–12). |
+| Ghi audit log & trả phản hồi | 12 | Ghi nhận kết quả chuẩn chi, audit log đồng bộ và gửi phản hồi về mạng thẻ/POS (ước lượng kiến trúc). |
+| Dự phòng jitter mạng nội bộ & hàng đợi | 8 | Biên an toàn cho dao động mạng giữa các microservice và hàng đợi nhẹ; tổng toàn luồng `8 + 7 + 18 + 22 + 25 + 12 + 8 = 100 ms`. |
 
-Vì sao SLO đặt trên p99 chứ không phải trung bình: _(điền)_
+Vì sao SLO đặt trên p99 chứ không phải trung bình: Trung bình (`mean` hoặc `p50`) bị chi phối bởi 90–99% yêu cầu nhanh nên che lấp hiện tượng chậm ở phần đuôi. Thực tế trên `results/ramp.csv` (`pg-hnsw, ef_search=40`), tại `conc=32` (dòng 13), `mean_ms = 12.44 ms` và `p50_ms = 9.41 ms` vẫn thấp hơn 25 ms nhưng `p99_ms = 31.35 ms` đã vi phạm SLO; tại `conc=64` (dòng 14), `mean_ms = 25.46 ms` mới chớm ngưỡng nhưng `p99_ms = 79.49 ms` (gấp >3 lần). Ở cao điểm `2 000 TPS`, 1% giao dịch ở đuôi `p99` tương ứng `20 giao dịch/giây` (`1 200 giao dịch/phút`) bị vượt ngưỡng 100 ms và rơi sang giám sát bất đồng bộ hoặc timeout ở POS, gây từ chối nhầm thẻ hợp lệ và kích hoạt retry làm nghẽn thêm hệ thống. Về cơ chế, đuôi độ trễ sinh ra từ xếp hàng chờ CPU/lock, GC, checkpoint/WAL flush hoặc page fault; đồng thời theo hiệu ứng *tail-at-scale*, một request đi tuần tự qua nhiều bước (gateway → rule → ML → vector → audit), xác suất tất cả các bước đều không rơi vào đuôi 1% giảm nhanh theo cấp số nhân, nên nếu không khống chế `p99` từng bước thì `p99` toàn luồng sẽ vượt 100 ms dù giá trị trung bình vẫn thấp.
 
-**A2.** p50 và p99 của exact search trên PaySim (`results/fraud.csv`, dòng `index=none`): _(điền)_. Có cần ANN ở quy mô này không, và từ quy mô nào thì bắt buộc: _(điền)_
+**A2.** p50 và p99 của exact search trên PaySim (`results/fraud.csv`, dòng `index=none`): ở lần chạy mới nhất (`results/fraud.csv`, dòng 3, `2026-12-07 15:53:54`, `index=none, setting=exact, k=10, uses_index=False`), `p50_ms = 9.348 ms` và `p99_ms = 11.184 ms` (lần chạy trước ở `results/fraud.csv`, dòng 2, `2026-12-07 15:44:48`: `p50_ms = 9.942 ms`, `p99_ms = 15.996 ms`; cả hai đều đạt `recall = 1.0`, `catch_at_fpr = 0.8915`, `roc_auc = 0.9796`, `build_s = 0`, `index_mb = 0`). Có cần ANN ở quy mô này không, và từ quy mô nào thì bắt buộc: ở quy mô tập PaySim hiện tại (`~70 000` dòng × `10` chiều, 1 client; tham chiếu thêm `results/state.json`, dòng 11 có `live_rows = 95000` ở bảng nạp), exact search đạt `p99 = 11.184 ms` (`results/fraud.csv`, dòng 3), thấp hơn hẳn ngưỡng `25 ms` nên **chưa bắt buộc** dùng ANN nếu chỉ xét độ trễ đơn lẻ 1 client (và tiết kiệm được thời gian build cũng như RAM cho index). Tuy nhiên exact kNN (flat scan) có độ phức tạp tuyến tính $O(N \cdot D)$ theo số vector $N$ và số chiều $D$. Nhân tỷ lệ tuyến tính từ `p99 = 11.184 ms` ở `~70 000` dòng (`results/fraud.csv`, dòng 3), ngưỡng chạm `25 ms` là $70\,000 \times (25 / 11{,}184) \approx 156\,500$ dòng (nếu tính theo mức `15.996 ms` ở dòng 2 thì chỉ khoảng $70\,000 \times (25 / 15{,}996) \approx 109\,400$ dòng). Nếu tăng số chiều từ `10` lên vài trăm chiều (ví dụ `768` chiều) hoặc chạy tải đồng thời nhiều client gây tranh chấp băng thông bộ nhớ/CPU, ngưỡng $N$ này còn giảm mạnh hơn nhiều; vì vậy từ khoảng `110 000–160 000` vector trở lên (10 chiều) — và chắc chắn ở quy mô hàng triệu đến 100 triệu giao dịch — ANN ($O(\log N)$) là bắt buộc.
 
-**A3.** Đầu gối trong `results/ramp.csv` và `results/ramp.png`: _(điền)_. Kiểm `L=X*R` so với `conc`: _(điền)_. Số replica cho 2 000 TPS giờ cao điểm, kèm cách tính: _(điền)_
+**A3.** Đầu gối trong `results/ramp.csv` và `results/ramp.png`: xét các dòng hợp lệ của lượt `pg-hnsw, ef_search=40` (`results/ramp.csv`, dòng 8–14, `errors=0`, `throttled_pct=0.0`; bỏ qua dòng 2–6 lỗi `qps=0.0` và dòng 7 chạy lẻ), từ `conc=1` đến `conc=4` (dòng 8–10), `qps` tăng gần tuyến tính (`606.6` → `1209.4` → `2171.3`), `server_cores` tăng tương ứng (`0.68` → `1.38` → `2.66`), trong khi `mean_ms` (`1.65` → `1.84 ms`) và `p99_ms` (`3.69` → `4.74 ms`) tăng rất ít. Tại `conc=8` (dòng 11), `qps` đạt trần `2689.5 QPS` (`mean_ms = 2.97 ms`, `p99_ms = 6.65 ms`) khi `server_cores = 3.8` tiệm cận giới hạn ~4 lõi (`3.90–3.93`). Từ `conc=16` trở đi (dòng 12–14), `server_cores` bão hoà (`3.93` → `3.90` → `3.91`), `qps` đi ngang rồi giảm nhẹ (`2630.1` → `2575.5` → `2519.0`), còn độ trễ tăng vọt: `p99_ms = 14.75 ms` (`conc=16`, dòng 12), `31.35 ms` (`conc=32`, dòng 13 — vượt SLO `25 ms`) và `79.49 ms` (`conc=64`, dòng 14). Biểu đồ `results/ramp.png` (đường tím `17:02`) minh hoạ rõ khúc gập này: đồ thị QPS bên trái gãy ngang tại $2^3$ (`conc=8`), còn đồ thị `p99 ms` bên phải leo dốc mạnh từ $2^4$ đến $2^6$. Như vậy **đầu gối (knee)** nằm tại khoảng `conc=4`–`8` (đỉnh thông lượng tại `conc=8`, dòng 11). Kiểm `L=X*R` so với `conc`: với $X = \text{qps}$ và $R = \text{mean\_ms} / 1000$, kiểm tra qua các dòng 8–14 của `results/ramp.csv`: `conc=1` (dòng 8): $606.6 \times 0.00165 = 1.00$ (`littles_L=1.0`); `conc=2` (dòng 9): $1209.4 \times 0.00165 = 2.00$ (`littles_L=2.0`); `conc=4` (dòng 10): $2171.3 \times 0.00184 = 4.00$ (`littles_L=4.0`); `conc=8` (dòng 11): $2689.5 \times 0.00297 = 7.99$ (`littles_L=7.99`); `conc=16` (dòng 12): $2630.1 \times 0.00609 = 16.02$ (`littles_L=16.02`); `conc=32` (dòng 13): $2575.5 \times 0.01244 = 32.04$ (`littles_L=32.04`); `conc=64` (dòng 14): $2519.0 \times 0.02546 = 64.13$ (`littles_L=64.13`). Giá trị `littles_L` khớp chặt với `conc` ở cả trước và sau đầu gối vì bài đo chạy theo mô hình *closed-loop*: mỗi client luôn giữ đúng 1 request in-flight ($L \approx \text{conc}$). Trước đầu gối (`conc ≤ 4`), CPU chưa bão hoà, hàng đợi nhỏ nên $R$ gần không đổi và $X = L/R$ tăng theo `conc`; sau đầu gối (`conc ≥ 8`), CPU bão hoà giữ $X$ đi ngang quanh `~2630–2690 QPS` nên theo $R = L/X$, thời gian đáp ứng $R$ và `p99` phải tăng tỷ lệ thuận với `conc` do xếp hàng chờ CPU. Số replica cho 2 000 TPS giờ cao điểm, kèm cách tính: cấu hình `pg-hnsw, ef_search=40` giữ `p99 ≤ 25 ms` tới `conc=16` (`2630.1 QPS`, `p99 = 14.75 ms`, dòng 12), nhưng để tránh vùng bão hoà CPU và chừa biên an toàn cho burst cũng như tải ghi/xoá đồng thời (Phần D) và lọc chi nhánh (Phần C), chọn mức tải an toàn ~70% công suất đỉnh `2689.5 QPS` (dòng 11): $\text{QPS\_an\_toàn} = 0.7 \times 2689.5 \approx 1882.7\text{ QPS}$ (tương đương vùng đầu gối `conc=4` đạt `2171.3 QPS`, `p99 = 4.74 ms`, `server_cores = 2.66`, dòng 10). Số replica chịu tải là $\lceil 2000 / 1882.7 \rceil = 2$ replica; cộng thêm 1 replica dự phòng theo mô hình $N+1$ để bảo đảm sẵn sàng 24/7 khi 1 node lỗi hoặc bảo trì, tổng cộng cần **3 replica** (read-replica cho truy vấn tra cứu; Phần D hiệu chỉnh tiếp theo `qd-int8`).
 
 ## Phần B: index và đánh đổi
 
-**B1.** Bảng cấu hình (ít nhất 3, tính cả `pg-hnsw`, có ít nhất 1 Postgres không phải HNSW float32 và 1 Qdrant có nén). Kèm `results/pareto.png`.
+**B1.** Bảng cấu hình (`results/sweep.csv`, bỏ các dòng 2–4 lỗi `errors=8`, `qps=0.0`, chọn điểm rẻ nhất đạt `recall ≥ 0,90` tại `conc=8`):
 
 | engine | `--opt` | build (s) | dung lượng (MB) | RAM (MB) | `--set` rẻ nhất đạt recall ≥ 0,90 | recall | QPS |
 |---|---|---:|---:|---:|---|---:|---:|
-| _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ |
+| `pg-hnsw` (`results/sweep.csv`, dòng 6) | _(mặc định)_ | 59.6 | 371.1 | 832.4 | `ef_search=20` | 0.9047 | 3472.1 |
+| `pg-vchordrq` (`results/sweep.csv`, dòng 14) | _(mặc định)_ | 11.9 | 394.4 | 1015.0 | `probes=10` | 0.9041 | 2352.9 |
+| `pg-halfvec` (`results/sweep.csv`, dòng 19) | _(mặc định)_ | 51.0 | 185.6 | 1030.1 | `ef_search=20` | 0.9039 | 3540.6 |
+| `qd-int8` (`results/sweep.csv`, dòng 25) | _(mặc định)_ | 7.0 | 1641.0 | 612.0 | `ef=32` | 0.9055 | 3276.6 |
 
-VectorChord so với HNSW (thời gian build và cái giá phải trả): _(điền)_. `halfvec` giảm dung lượng bao nhiêu, và vì sao QPS có thể tăng: _(điền)_
+![Pareto recall-QPS](results/pareto.png)
 
-**B2.** Ba lần chạy lại cùng một điểm (cấu hình: _(điền)_): QPS _(điền)_, recall _(điền)_. Khác biệt tối thiểu đáng tin giữa hai cấu hình: _(điền)_
+Trên `results/pareto.png`, nhóm `pg-halfvec`/`pg-hnsw` dẫn đầu nhẹ tại `recall ≈ 0.90`, nhưng từ `recall ≥ 0.95` trở lên đường `qd-int8` vươn lên nằm ngoài cùng (`ef=64` đạt `2970.9–3013.9 QPS` tại `recall=0.9507`, dòng 26, 29, 30; `ef=128` đạt `2478.2 QPS` tại `recall=0.9732`, dòng 27).
 
-**B3.** Bảng PaySim (`results/fraud.csv`):
+VectorChord so với HNSW (thời gian build và cái giá phải trả): `pg-vchordrq` build trong `11.9 s` (`results/sweep.csv`, dòng 11–17), nhanh hơn `pg-hnsw` (`59.6 s`, dòng 5–10) là **5,01×** nhờ phân cụm IVF kết hợp lượng tử hoá RaBitQ thay vì chèn tham lam vào đồ thị nhiều tầng. Cái giá phải trả tại mức `recall ≥ 0,90` (`probes=10`, dòng 14) so với `pg-hnsw` (`ef_search=20`, dòng 6) là thông lượng thấp hơn (~32,2%: `2352.9` vs `3472.1 QPS`; `p99_ms` tăng `8.40 ms` vs `5.84 ms`), dung lượng index lớn hơn (`size_mb = 394.4` vs `371.1 MB`) và RAM tiến trình cao hơn (`mem_mb = 1015.0` vs `832.4 MB`). `halfvec` giảm dung lượng bao nhiêu, và vì sao QPS có thể tăng: `pg-halfvec` dùng float 16-bit nên giảm dung lượng index đúng **50,0%** (`185.6 MB` ở dòng 18–23 so với `371.1 MB` ở dòng 5–10). Nhờ kích thước vector và đồ thị thu nhỏ một nửa, nhiều trang index nằm vừa hơn trong `shared_buffers`/cache và lượng dữ liệu chuyển từ RAM qua bus bộ nhớ ở mỗi bước duyệt giảm mạnh, giúp QPS tăng từ `3472.1` lên `3540.6` ở `ef_search=20` (dòng 6 vs 19) và từ `2504.9` lên `2834.2` (+13,1%) ở `ef_search=40` (dòng 7 vs 20).
+
+**B2.** Ba lần chạy lại cùng một điểm (cấu hình: `qd-int8`, `--opt` mặc định, `--set ef=64`, `conc=8`, `results/sweep.csv`, dòng 26, 29, 30): QPS lần lượt là `2970.9` (dòng 26), `3006.0` (dòng 29), `3013.9` (dòng 30) — trung bình `2996.9 QPS`, biên dao động `max − min = 43.0 QPS` (`1,43%` quanh trung bình, độ lệch chuẩn `≈ 22.9 QPS`); recall cả 3 lần đều là `0.9507` (dao động `0`, tất định trên cùng đồ thị). Khác biệt tối thiểu đáng tin giữa hai cấu hình: để vượt qua nhiễu đo thực tế (`~1,5%` ở mức `conc=8`), hai cấu hình chỉ nên kết luận hơn/kém rõ rệt khi chênh lệch QPS đạt ít nhất **≥ 3–5%** (tức khoảng `≥ 100–150 QPS` quanh mốc `3 000 QPS`); những chênh lệch nhỏ hơn (như `3540.6` vs `3472.1 QPS` ≈ `1,97%`) cần chạy lặp kiểm chứng thêm.
+
+**B3.** Bảng PaySim (`results/fraud.csv`, dòng 2–26, `k=10`):
 
 | index | tham số | recall@k | fill | catch@1% | AUC | p99 (ms) |
 |---|---|---:|---:|---:|---:|---:|
-| _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ |
+| `none` (`results/fraud.csv`, dòng 2) | `exact` | 1.0000 | 1.0000 | 0.8915 | 0.9796 | 15.996 |
+| `none` (`results/fraud.csv`, dòng 3) | `exact` | 1.0000 | 1.0000 | 0.8915 | 0.9796 | 11.184 |
+| `hnsw` (`results/fraud.csv`, dòng 4) | `m=16,ef_c=64 · ef_search=5` (build 1) | 0.4804 | 0.5005 | 0.8833 | 0.9638 | 0.800 |
+| `hnsw` (`results/fraud.csv`, dòng 5) | `m=16,ef_c=64 · ef_search=10` (build 1) | 0.9552 | 1.0000 | 0.8827 | 0.9771 | 0.886 |
+| `hnsw` (`results/fraud.csv`, dòng 6) | `m=16,ef_c=64 · ef_search=20` (build 1) | 0.9605 | 1.0000 | 0.8862 | 0.9779 | 0.877 |
+| `hnsw` (`results/fraud.csv`, dòng 7) | `m=16,ef_c=64 · ef_search=40` (build 1) | 0.9667 | 1.0000 | 0.8884 | 0.9784 | 0.971 |
+| `hnsw` (`results/fraud.csv`, dòng 8) | `m=16,ef_c=64 · ef_search=100` (build 1) | 0.9745 | 1.0000 | 0.8906 | 0.9786 | 1.357 |
+| `hnsw` (`results/fraud.csv`, dòng 9) | `m=16,ef_c=64 · ef_search=5` (build 2) | 0.4747 | 0.5006 | 0.8679 | 0.9654 | 0.780 |
+| `hnsw` (`results/fraud.csv`, dòng 10) | `m=16,ef_c=64 · ef_search=10` (build 2) | 0.9459 | 1.0000 | 0.8778 | 0.9768 | 0.893 |
+| `hnsw` (`results/fraud.csv`, dòng 11) | `m=16,ef_c=64 · ef_search=20` (build 2) | 0.9548 | 1.0000 | 0.8796 | 0.9775 | 0.866 |
+| `hnsw` (`results/fraud.csv`, dòng 12) | `m=16,ef_c=64 · ef_search=40` (build 2) | 0.9630 | 1.0000 | 0.8818 | 0.9781 | 1.038 |
+| `hnsw` (`results/fraud.csv`, dòng 13) | `m=16,ef_c=64 · ef_search=100` (build 2) | 0.9726 | 1.0000 | 0.8880 | 0.9787 | 1.148 |
+| `hnsw` (`results/fraud.csv`, dòng 14) | `m=4,ef_c=16 · ef_search=5` (build 1) | 0.4421 | 0.5005 | 0.8723 | 0.9649 | 0.749 |
+| `hnsw` (`results/fraud.csv`, dòng 15) | `m=4,ef_c=16 · ef_search=10` (build 1) | 0.8459 | 1.0000 | 0.8745 | 0.9769 | 0.845 |
+| `hnsw` (`results/fraud.csv`, dòng 16) | `m=4,ef_c=16 · ef_search=20` (build 1) | 0.8619 | 1.0000 | 0.8794 | 0.9769 | 0.799 |
+| `hnsw` (`results/fraud.csv`, dòng 17) | `m=4,ef_c=16 · ef_search=40` (build 1) | 0.8774 | 1.0000 | 0.8791 | 0.9757 | 0.873 |
+| `hnsw` (`results/fraud.csv`, dòng 18) | `m=4,ef_c=16 · ef_search=5` (build 2) | 0.4582 | 0.5005 | 0.8694 | 0.9575 | 0.784 |
+| `hnsw` (`results/fraud.csv`, dòng 19) | `m=4,ef_c=16 · ef_search=10` (build 2) | 0.8817 | 1.0000 | 0.8672 | 0.9675 | 0.843 |
+| `hnsw` (`results/fraud.csv`, dòng 20) | `m=4,ef_c=16 · ef_search=20` (build 2) | 0.8955 | 1.0000 | 0.8668 | 0.9678 | 0.885 |
+| `hnsw` (`results/fraud.csv`, dòng 21) | `m=4,ef_c=16 · ef_search=40` (build 2) | 0.9060 | 1.0000 | 0.8672 | 0.9673 | 0.918 |
+| `ivfflat` (`results/fraud.csv`, dòng 22) | `lists=265 · probes=1` | 0.8744 | 0.9994 | 0.8893 | 0.9780 | 0.838 |
+| `ivfflat` (`results/fraud.csv`, dòng 23) | `lists=265 · probes=2` | 0.9781 | 1.0000 | 0.8913 | 0.9781 | 1.018 |
+| `ivfflat` (`results/fraud.csv`, dòng 24) | `lists=265 · probes=4` | 0.9986 | 1.0000 | 0.8915 | 0.9795 | 1.302 |
+| `ivfflat` (`results/fraud.csv`, dòng 25) | `lists=265 · probes=8` | 0.9999 | 1.0000 | 0.8915 | 0.9796 | 1.918 |
+| `ivfflat` (`results/fraud.csv`, dòng 26) | `lists=265 · probes=32` | 1.0000 | 1.0000 | 0.8915 | 0.9796 | 5.111 |
 
-- **B3a.** Cấu hình có `fill` < 1, vì sao, có exception không, metric production nào phát hiện: _(điền)_
-- **B3b.** Mức giảm recall so với mức giảm catch@1% ở (i) `ef_search` nhỏ nhất và (ii) m=4, và cơ chế: _(điền)_
-- **B3c.** Exact so với ANN, và lập luận ở quy mô 100 triệu giao dịch: _(điền)_
-- **B3d.** Độ trôi theo tuần và liên hệ với luật độ tươi: _(điền)_
+- **B3a.** Cấu hình có `fill` < 1, vì sao, có exception không, metric production nào phát hiện: tất cả 4 lượt `hnsw.ef_search=5` (`results/fraud.csv`, dòng 4, 9, 14, 18) đều có `fill = 0.5005–0.5006` (và `ivfflat.probes=1` ở dòng 22 có `fill = 0.9994`). Nguyên nhân: bộ tìm kiếm HNSW dừng khi tập ứng viên đạt kích thước `ef_search = 5`, nhỏ hơn `k = 10`, nên chỉ trả về tối đa 5 bản ghi/truy vấn (`≈ 50%` so với `k = 10`) mà **không ném bất kỳ exception SQL nào**. Trên production, phát hiện lỗi im lặng này bằng metric `fill_ratio = returned_k / k` (cảnh báo khi `avg(fill_ratio) < 1.0` hoặc tỷ lệ truy vấn có `returned_k < k` lớn hơn 0%).
+- **B3b.** Mức giảm recall so với mức giảm catch@1% ở (i) `ef_search` nhỏ nhất và (ii) m=4, và cơ chế: so với `exact` (`recall=1.0`, `catch@1%=0.8915`, `results/fraud.csv`, dòng 3), ở **(i) `ef_search=5` (`m=16`)**: `recall` tụt mạnh còn `0.4804` (dòng 4, giảm **-52,0%**) và `0.4747` (dòng 9, giảm **-52,5%**), trong khi `catch@1%` chỉ giảm còn `0.8833` (**-0,92%**) ở build 1 và `0.8679` (**-2,65%**) ở build 2. Ở **(ii) `m=4, ef_construction=16`** (`ef_search=40` khi `fill=1.0`): `recall` là `0.8774` (dòng 17, giảm **-12,3%**) và `0.9060` (dòng 21, giảm **-9,4%**), còn `catch@1%` là `0.8791` (**-1,39%**) ở build 1 và `0.8672` (**-2,73%**) ở build 2 (cũng cho thấy dao động giữa 2 lần dựng đồ thị của cùng `m=16` và `m=4`). Cơ chế: hàm chấm điểm dùng trọng số $1 / (d + 0.001)$ (`GUIDE.md`, mục 2.1, dòng 49), nên các hàng xóm cực gần ($d \approx 0$) nặng gấp ~1 000 lần hàng xóm xa ($d \approx 1$). Chừng nào thuật toán vẫn bắt được vài hàng xóm gần nhất đó, `catch@1%` chỉ giảm ít hơn nhiều so với `recall@10` (mất hàng xóm thứ 6–10 ít đổi quyết định). Tuy nhiên đồ thị thưa (`m=4`) hoặc cắt `ef_search` làm `catch@1%` dao động mạnh giữa các lần build (~1,4–2,7%), vì vậy phải đặt SLO trên **cả hai**: `recall@k` (cùng `fill=1.0`) làm guardrail ổn định kỹ thuật và `catch@FPR` làm KPI nghiệp vụ.
+- **B3c.** Exact so với ANN, và lập luận ở quy mô 100 triệu giao dịch: Exact (`results/fraud.csv`, dòng 3) đạt `p99 = 11.184 ms` (`recall=1.0`, `catch@1%=0.8915`), trong khi ANN chỉ mất `0.78–1.357 ms` (`hnsw m=16`, dòng 4–13) hoặc `1.302 ms` (`ivfflat probes=4`, dòng 24, vẫn giữ `recall=0.9986` và `catch@1%=0.8915`), tức nhanh hơn **8–14×**. Ở quy mô **100 triệu giao dịch** (tăng ~1 428× so với ~70 000 dòng PaySim), exact scan $O(N)$ sẽ vọt lên **~15–16 giây/truy vấn** (và hàng phút nếu vector nhiều trăm chiều), vượt xa trần `25 ms` (và `100 ms`), nên ANN ($O(\log N)$) kết hợp lượng tử hoá/quản lý bộ nhớ là bắt buộc.
+- **B3d.** Độ trôi theo tuần và liên hệ với luật độ tươi: Theo `GUIDE.md` mục 3 (dòng 146), tỷ lệ và kiểu gian lận trên PaySim biến động mạnh theo tuần. Nếu ca gian lận mới xác nhận bị chậm đưa vào bộ nhớ vector, mẫu trong index bị "già" đi và truy vấn mới chỉ khớp các láng giềng cũ không đại diện cho thủ đoạn hiện tại (giảm `catch@1%` dù `recall` tĩnh không đổi); do đó bắt buộc phải đáp ứng cam kết độ tươi `insert_lag_p99_s ≤ 2 s` ở Phần D (cùng chính sách đào tạo lại tâm cụm nếu dùng IVF khi phân phối trôi mạnh).
 
 ## Phần C: lọc theo chi nhánh và RLS
 
-Bảng Phần C (`results/branch.csv`):
+Bảng Phần C (`results/branch.csv`, dòng 2–22, `k=10, ef=40`):
 
 | chi nhánh (tỉ lệ) | chế độ | fill | recall | p99 (ms) | `foreign_rows` | `plan` |
 |---|---|---:|---:|---:|---:|---|
-| _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ |
+| `1` (`9.78%` · 17605 đ) | `post-filter` (dòng 2) | 0.392 | 0.3773 | 3.141 | 0 | `HNSW index scan` |
+| `1` (`9.78%` · 17605 đ) | `iterative-strict` (dòng 3) | 1.000 | 0.9430 | 2.049 | 0 | `HNSW index scan` |
+| `1` (`9.78%` · 17605 đ) | `iterative-relaxed` (dòng 4) | 1.000 | 0.9477 | 1.647 | 0 | `HNSW index scan` |
+| `1` (`9.78%` · 17605 đ) | `exact-btree` (dòng 5) | 1.000 | 1.0000 | 10.827 | 0 | `btree bitmap + sort` |
+| `1` (`9.78%` · 17605 đ) | `rls` (dòng 6) | 0.392 | 0.3773 | 3.393 | 0 | `HNSW index scan` |
+| `1` (`9.78%` · 17605 đ) | `rls-iterative` (dòng 7) | 1.000 | 0.9430 | 9.305 | 0 | `HNSW index scan` |
+| `1` (`9.78%` · 17605 đ) | `qdrant` (dòng 8) | 1.000 | 0.9967 | 5.627 | 0 | `qdrant filtered HNSW: 17605 points match` |
+| `18` (`1.04%` · 1864 đ) | `post-filter` (dòng 9) | 0.045 | 0.0453 | 1.176 | 0 | `HNSW index scan` |
+| `18` (`1.04%` · 1864 đ) | `iterative-strict` (dòng 10) | 1.000 | 0.9293 | 7.795 | 0 | `HNSW index scan` |
+| `18` (`1.04%` · 1864 đ) | `iterative-relaxed` (dòng 11) | 1.000 | 0.9617 | 5.571 | 0 | `HNSW index scan` |
+| `18` (`1.04%` · 1864 đ) | `exact-btree` (dòng 12) | 1.000 | 1.0000 | 1.980 | 0 | `btree bitmap + sort` |
+| `18` (`1.04%` · 1864 đ) | `rls` (dòng 13) | 0.045 | 0.0453 | 3.232 | 0 | `HNSW index scan` |
+| `18` (`1.04%` · 1864 đ) | `rls-iterative` (dòng 14) | 1.000 | 0.9293 | 11.043 | 0 | `HNSW index scan` |
+| `18` (`1.04%` · 1864 đ) | `qdrant` (dòng 15) | 1.000 | 1.0000 | 3.543 | 0 | `qdrant payload-index scan (exact): 1864 points match` |
+| `95` (`0.20%` · 358 đ) | `post-filter` (dòng 16) | 1.000 | 1.0000 | 1.428 | 0 | `btree bitmap + sort` |
+| `95` (`0.20%` · 358 đ) | `iterative-strict` (dòng 17) | 1.000 | 1.0000 | 0.966 | 0 | `btree bitmap + sort` |
+| `95` (`0.20%` · 358 đ) | `iterative-relaxed` (dòng 18) | 1.000 | 1.0000 | 1.036 | 0 | `btree bitmap + sort` |
+| `95` (`0.20%` · 358 đ) | `exact-btree` (dòng 19) | 1.000 | 1.0000 | 1.134 | 0 | `btree bitmap + sort` |
+| `95` (`0.20%` · 358 đ) | `rls` (dòng 20) | 1.000 | 1.0000 | 3.130 | 0 | `btree bitmap + sort` |
+| `95` (`0.20%` · 358 đ) | `rls-iterative` (dòng 21) | 1.000 | 1.0000 | 4.771 | 0 | `btree bitmap + sort` |
+| `95` (`0.20%` · 358 đ) | `qdrant` (dòng 22) | 1.000 | 1.0000 | 2.236 | 0 | `qdrant payload-index scan (exact): 358 points match` |
 
-- **C1.** Fill kỳ vọng tính tay (`ef_search` × tỉ lệ chi nhánh) so với số đo, và vì sao kiểm thử "0 dòng lạ" chưa đủ: _(điền)_
-- **C2.** Đường planner chọn ở chi nhánh nhỏ nhất, chi phí exact-btree ở chi nhánh 10%, luật chọn đường theo kích thước chi nhánh: _(điền)_
-- **C3.** `iterative-strict` so với `iterative-relaxed`, và vì sao phải sắp xếp lại bên ngoài: _(điền)_
-- **C4.** Kết quả `leak` (`results/leak-*.json`):
+- **C1.** Fill kỳ vọng tính tay (`ef_search` × tỉ lệ chi nhánh) so với số đo, và vì sao kiểm thử "0 dòng lạ" chưa đủ: với `ef_search = 40` và `k = 10`, ở chi nhánh 1 (`share = 0.0978`): $40 \times 0.0978 = 3.91$ ứng viên → $\text{fill}_{\text{kỳ vọng}} \approx 0.391$, khớp với số đo `fill = 0.392` (`recall = 0.3773`) của cả `post-filter` và `rls` (`results/branch.csv`, dòng 2, 6). Ở chi nhánh 18 (`share = 0.0104`): $40 \times 0.0104 = 0.42$ ứng viên → $\text{fill}_{\text{kỳ vọng}} \approx 0.042$, khớp với số đo `fill = 0.045` (`recall = 0.0453`) ở dòng 9, 13. Hệ quả trực tiếp: giao dịch viên tại chi nhánh ~1% hầu như nhận danh sách **trống (0 kết quả)** hoặc tối đa 1 dòng cho mọi giao dịch. Kiểm thử chỉ kiểm tra `foreign_rows = 0` vẫn pass trên tất cả các dòng 2, 6, 9, 13 dù `fill` tụt xuống `0.045` và `recall` còn `0.0453` — tức tính năng đã hỏng hoàn toàn mà test bảo mật không phát hiện; vì vậy kiểm thử bắt buộc phải gộp `foreign_rows == 0` với `fill == 1.0` và `recall ≥ 0.90`.
+- **C2.** Đường planner chọn ở chi nhánh nhỏ nhất, chi phí exact-btree ở chi nhánh 10%, luật chọn đường theo kích thước chi nhánh: ở chi nhánh nhỏ nhất `95` (`share = 0.002`, `358` điểm, dòng 16–21), planner Postgres tự chọn `btree bitmap + sort` ở mọi chế độ, đạt `fill = 1.0`, `recall = 1.0`, `p99 = 0.966–1.428 ms` (không RLS) và `3.13–4.771 ms` (có RLS). Ở chi nhánh 10% (`1`, `17605` điểm), `exact-btree` (`btree bitmap + sort`, dòng 5) mất `p99 = 10.827 ms` (`p50 = 7.124 ms`), chậm hơn ~5,3–6,6× so với `iterative-strict` (`2.049 ms`, dòng 3) và `iterative-relaxed` (`1.647 ms`, dòng 4); ngược lại ở chi nhánh 1% (`18`, `1864` điểm), `exact-btree` (dòng 12) chỉ mất `p99 = 1.98 ms`, nhanh hơn cả `iterative-strict` (`7.795 ms`, dòng 10) và `iterative-relaxed` (`5.571 ms`, dòng 11). Luật chọn đường: khi số dòng của chi nhánh dưới ~`2 000–3 000` (tương ứng tỷ lệ `≤ 1–1,5%`, gần ngưỡng `full_scan_threshold ~2560` của Qdrant), dùng **`exact-btree`** (`btree bitmap + sort`) để vừa đạt `recall = 1.0` vừa có `p99 < 2 ms`; khi chi nhánh lớn hơn ngưỡng đó (`> 1,5–2%`), dùng **HNSW + `iterative_scan`**.
+- **C3.** `iterative-strict` so với `iterative-relaxed`, và vì sao phải sắp xếp lại bên ngoài: trên `results/branch.csv`, tại chi nhánh 10% (`1`), `iterative-relaxed` (dòng 4) giảm `p99` từ `2.049 ms` xuống `1.647 ms` (`recall`: `0.9477` vs `0.9430`); tại chi nhánh 1% (`18`), `iterative-relaxed` (dòng 11) giảm `p99` từ `7.795 ms` xuống `5.571 ms` (-28,5%) và đạt `recall = 0.9617` (so với `0.9293` ở dòng 10). Cơ chế: `strict_order` buộc đồ thị trả kết quả đúng thứ tự khoảng cách tăng dần nên tốn nhiều bước duyệt/CPU hơn ở lọc sâu, còn `relaxed_order` nới lỏng thứ tự khoảng cách nội bộ để thu đủ ứng viên nhanh hơn (giảm CPU/độ trễ). Vì thứ tự trả về từ `relaxed_order` bị lệch nhẹ, câu SQL bắt buộc phải bọc quét trong **CTE `MATERIALIZED`** rồi `ORDER BY distance LIMIT k` ở truy vấn ngoài để ép Postgres gom hết ứng viên trước khi xếp hạng lại chính xác; nếu quên, optimizer có thể đẩy `LIMIT` xuống hoặc giữ thứ tự lệch, làm sai danh sách top-$k$.
+- **C4.** Kết quả `leak` (`results/leak-20261208-001858.json`, dòng 1–66):
 
 | phép thử | số dòng thấy | dòng chi nhánh khác | ý nghĩa |
 |---|---:|---:|---|
-| _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ |
+| `analyst + SET LOCAL branch` (dòng 2–9) | 1864 | 0 | Đường an toàn chuẩn (`pass: true`) |
+| `analyst, quên đặt branch` (dòng 10–17) | 0 | 0 | Fail-closed: thiếu ngữ cảnh → trả 0 dòng |
+| `pool: request trước SET (session), request sau quên` (dòng 18–25) | 17605 | 17605 | Rò chéo chi nhánh: ngữ cảnh session còn bám trên connection |
+| `view của superuser (security_invoker=false)` (dòng 26–33) | 180000 | 178136 | Rò toàn bảng: view chạy bằng quyền owner, bỏ qua RLS |
+| `view security_invoker=true` (dòng 34–41) | 1864 | 0 | Đã sửa: view chạy bằng quyền người gọi (`analyst`) |
+| `hàm SECURITY DEFINER (top-k)` (dòng 42–49) | 10 | 8 | Rò chéo: hàm chạy bằng quyền owner, trả top-k toàn ngân hàng |
+| `hàm SECURITY INVOKER (top-k)` (dòng 50–57) | 2 | 0 | Đã sửa: mặc định INVOKER (`foreign_rows = 0`) |
+| `role BYPASSRLS (etl_job)` (dòng 58–65) | 180000 | 178136 | Đúng thiết kế cho ETL nhưng phải nằm trong danh sách audit |
 
-  Cách sửa và kiểm thử CI cho từng đường lách trong bốn đường ở docs/GUIDE.md mục 2.4: _(điền)_
-- **C5.** Cơ chế bắt buộc filter `branch_id` cho Qdrant và cái giá của nó: _(điền)_
+  Cách sửa và kiểm thử CI cho từng đường lách trong bốn đường ở docs/GUIDE.md mục 2.4: (1) **Connection pool**: luôn dùng `SET LOCAL app.branch_id = ...` trong transaction và chạy `DISCARD ALL`/`RESET ALL` khi trả connection về pool; *CI test*: mượn connection thực thi request chi nhánh A rồi trả lại pool và chạy request quên `SET`, assert `visible_rows == 0 && foreign_rows == 0`. (2) **View thường**: khai báo mọi view với `WITH (security_invoker = true)`; *CI test*: truy vấn `pg_class.reloptions` kiểm tra 100% view trên bảng RLS bật `security_invoker=true` và chạy probe bằng `analyst` assert `foreign_rows == 0`. (3) **Hàm `SECURITY DEFINER`**: giữ mặc định `SECURITY INVOKER` cho mọi hàm tra cứu (nếu bắt buộc `DEFINER` phải kiểm tra `app.branch_id` tường minh và `SET search_path`); *CI test*: quét `pg_proc.prosecdef = false` trên toàn bộ hàm API và gọi hàm top-$k$ bằng `analyst` assert `foreign_rows == 0`. (4) **Role `BYPASSRLS`**: role ứng dụng dùng `analyst` (`NOBYPASSRLS`, `NOSUPERUSER`), tách riêng `etl_job` có kiểm toán; *CI test*: quét `pg_roles` assert không có role ứng dụng nào có `rolbypassrls` hay `rolsuper`, và khớp danh sách cho phép (`allowlist`) cho mọi role có `rolbypassrls = true`.
+- **C5.** Cơ chế bắt buộc filter `branch_id` cho Qdrant và cái giá của nó: trên `results/branch.csv`, ở chi nhánh 10% (`17605` điểm, dòng 8) Qdrant dùng `filtered HNSW` (`fill=1.0`, `recall=0.9967`, `p99=5.627 ms`), còn ở chi nhánh 1% (`1864` điểm, dòng 15) và 0.2% (`358` điểm, dòng 22) vì số điểm khớp nhỏ hơn `full_scan_threshold ~2560 vectors` nên tự chuyển sang `payload-index scan (exact)` (`fill=1.0`, `recall=1.0`, `p99=3.543 ms` và `2.236 ms`). Cơ chế bắt buộc filter: vì Qdrant không có RLS gắn session ở tầng DB, phải đặt lớp **API gateway / service middleware** trích `branch_id` từ JWT/claim đã xác thực (không nhận từ input người dùng) để tự động tiêm `Filter(must=[branch_id == claim])` vào mọi truy vấn và kiểm soát kết nối mạng chỉ cho phép gateway gọi Qdrant. Cái giá: mất lớp bảo vệ *defense-in-depth* ở tầng dữ liệu (lỗi code ở gateway hoặc gọi trực tiếp vào port Qdrant sẽ làm rò toàn bộ dữ liệu), phải phát triển/audit riêng lớp gateway và tốn thêm RAM/thời gian index cho payload index `branch_id`.
 
 ## Phần D: cuộc đua giờ cao điểm
 
-Dòng leaderboard tốt nhất (`results/leaderboard.csv`) và `results/race-*.json` tương ứng: _(điền)_
+Dòng leaderboard tốt nhất (`results/leaderboard.csv`) và `results/race-*.json` tương ứng: `results/leaderboard.csv`, dòng 2 (`team=2A202603526`, `engine=qd-int8`, `build=""`, `params=ef=32`, `qps=2864.3`, `p99_ms=12.05`, `recall=0.9041`, `ghosts=0`, `write_ratio=0.996`, `mem_mb=824.9`, `size_mb=1641.0`, `slo_met=True`, `score=2864.3`) và `results/race-2A202603526-qd-int8-20261208-002716.json` (`conc=16`, `errors=0`, `littles_L=15.98`, `server_cores=3.56`, `inserted=2995/3000`, `customers_erased=239/240`, `rows_erased=656`, `live_rows=97339`, `segments=2`).
 
-`insert_lag_p99_s`: _(điền)_ · `erasure_lag_p99_s`: _(điền)_ · `write_ratio`: _(điền)_
+`insert_lag_p99_s`: `0.101` (`results/leaderboard.csv`, dòng 2; exact `0.1006 s`, `results/race-2A202603526-qd-int8-20261208-002716.json`, dòng 29–31) · `erasure_lag_p99_s`: `0.089` (`results/leaderboard.csv`, dòng 2; exact `0.0888 s`, `results/race-2A202603526-qd-int8-20261208-002716.json`, dòng 35–37) · `write_ratio`: `0.996` (`results/leaderboard.csv`, dòng 2)
 
 Năm câu giải thích, mỗi câu dẫn số đo Phần A–C:
-1. _(điền)_
-2. _(điền)_
-3. _(điền)_
-4. _(điền)_
-5. _(điền)_
+1. Tại `conc=16` ở Phần A3 (`results/ramp.csv`, dòng 12), `pg-hnsw` (`ef_search=40`) chỉ đọc đã chạm trần CPU (`server_cores=3.93`) với `p99 = 14.75 ms` và vượt SLO ở `conc=32` (`31.35 ms`), trong khi `qd-int8` (`ef=32`) trong Phần D vẫn đạt `2864.3 QPS` và `p99 = 12.05 ms` (nhỏ hơn một nửa trần `25 ms`, `server_cores = 3.56`) ngay cả khi chạy đồng thời 50 inserts/s và 4 erasures/s.
+2. Trên đường Pareto ở Phần B1 (`results/sweep.csv`, dòng 25), `qd-int8` (`ef=32`) là cấu hình nhẹ CPU nhất ở `recall ≥ 0,90` (`server_cores = 2.25` tại `conc=8`, đạt `3276.6 QPS`, `recall = 0.9055`), giữ biên độ `recall` an toàn khi chuyển sang tải có churn ở Phần D (`recall_after_churn = 0.9041`, `results/race-2A202603526-qd-int8-20261208-002716.json`, dòng 41) mà không phải trả thêm ~9% chi phí QPS của `ef=64` (`2970.9–3013.9 QPS` đo lặp ở Phần B2, `results/sweep.csv`, dòng 26, 29, 30).
+3. Nhờ lượng tử hoá int8 chỉ chiếm `mem_mb = 612.0 MB` lúc tĩnh (`results/sweep.csv`, dòng 25, thấp hơn `832.4–1030.1 MB` của các engine Postgres ở dòng 6, 14, 19), khi nhận thêm `2995` bản ghi mới và xoá `656` dòng (`239` khách hàng) ở Phần D (`results/race-2A202603526-qd-int8-20261208-002716.json`, dòng 22–24), tổng RAM chỉ lên `824.9 MB` với `2 segments`, `ghost_hits = 0`, `insert_lag_p99_s = 0.101 s` (đáp ứng dư dả ngưỡng `≤ 2 s` chống trôi gian lận nêu ở Phần B3d) và `erasure_lag_p99_s = 0.089 s`.
+4. Ở Phần C (`results/branch.csv`, dòng 8, 15, 22), Qdrant xử lý lọc chi nhánh bằng `filtered HNSW` ở chi nhánh 10% (`recall = 0.9967`, `p99 = 5.627 ms`) và tự chuyển sang `payload-index scan (exact)` ở chi nhánh 1% và 0.2% (`recall = 1.0`, `fill = 1.0`, `p99 = 3.543 ms` và `2.236 ms`), tránh hoàn toàn lỗi tụt `fill = 0.045` của `rls` Postgres (dòng 13) và nhanh hơn `rls-iterative` (`p99 = 9.305–11.043 ms`, dòng 7, 14).
+5. Dù có dao động tự nhiên `~1,43%` giữa các lần chạy như đo tại B2 (`results/sweep.csv`, dòng 26, 29, 30) và tải ghi/xoá làm `timeline_p99` dao động lên tối đa `15.43 ms` ở giây 55 (`results/race-2A202603526-qd-int8-20261208-002716.json`, dòng 166), toàn bộ 6 điều kiện kiểm tra (`recall`, `p99`, `no_errors`, `no_ghosts`, `fresh`, `writes_kept_up`, dòng 171–178) vẫn đạt `true` với `write_ratio = 0.996` (`> 0.95`).
 
 ## Phần E: memo kiến trúc cho hội đồng rủi ro (tối đa 1 trang)
 
-Lựa chọn (pgvector trong Postgres sẵn có / Qdrant tách riêng / kết hợp): _(điền)_
+Lựa chọn (pgvector trong Postgres sẵn có / Qdrant tách riêng / kết hợp): **Kết hợp — Postgres (nguồn sự thật lưu hồ sơ giao dịch, audit, RLS) + Qdrant (`qd-int8`, `ef=32`) cho luồng tra cứu vector 24/7**.
 
-1. **Số đo** (p99, QPS tại recall ≥ 0,90, catch@1% ở cấu hình chọn, fill ở chi nhánh 1%): _(điền)_
-2. **Cô lập chi nhánh** (cơ chế, đường rò đã kiểm thử, rủi ro còn lại): _(điền)_
-3. **Dữ liệu nhạy cảm và quyền xoá** (dẫn đúng điều, khoản; cơ chế xoá theo `customer_id`; `erasure_lag_p99_s` so với thời hạn; VACUUM và optimizer; khi nào được giữ lại hồ sơ và vector nằm ở đâu): _(điền)_
-4. **Vận hành theo TT 09/2020** (cấp độ hệ thống, loại thông tin và mã hoá khi lưu, sao lưu và khôi phục, log, tài khoản dịch vụ; thêm một hệ thống thì phải làm thêm gì): _(điền)_
-5. **Rollback** (cách quay lại và thời gian): _(điền)_
-6. **Giới hạn của bằng chứng**: _(điền)_
+1. **Số đo**: Trên `qd-int8` (`ef=32`, `conc=16` kèm ghi/xoá, `results/leaderboard.csv`, dòng 2 & `results/race-2A202603526-qd-int8-20261208-002716.json`): `p99 = 12.05 ms` (≤ 25 ms), `2864.3 QPS`, `recall = 0.9041`, `ghosts = 0`, `insert_lag_p99_s = 0.101 s` (≤ 2 s), `erasure_lag_p99_s = 0.089 s`; tại `conc=8` chỉ đọc đạt `3276.6 QPS`, `recall = 0.9055`, `p99 = 5.56 ms` (`results/sweep.csv`, dòng 25). Lọc chi nhánh 1% trên Qdrant đạt `fill = 1.0`, `recall = 1.0`, `p99 = 3.543 ms` (`results/branch.csv`, dòng 15). Trên PaySim Fraud (`results/fraud.csv`), `exact` đạt `catch@1% = 0.8915` (`p99 = 11.184 ms`, dòng 3), còn HNSW `ef_search=20–40` (dòng 6–7) giữ `catch@1% = 0.8862–0.8884` ở `p99 = 0.877–0.971 ms`.
+2. **Cô lập chi nhánh**: Postgres bật `ENABLE/FORCE ROW LEVEL SECURITY` theo `app.branch_id` kết hợp `SET LOCAL` và `iterative_scan`; Qdrant ép payload filter `branch_id` (tạo payload index trước khi nạp) tại API gateway lấy trực tiếp từ JWT đã xác thực. Đã kiểm thử 4 đường rò RLS trên Postgres (`results/leak-20261208-001858.json`): pool giữ session (`17605` dòng lạ), view không `security_invoker=true` (`178136` dòng lạ), hàm `SECURITY DEFINER` (`8` dòng lạ) và role `BYPASSRLS` (`178136` dòng lạ), kèm cách khắc phục (`SET LOCAL` + `DISCARD ALL`, `security_invoker=true`, `SECURITY INVOKER`, audit role ETL). Rủi ro còn lại: Qdrant không có RLS ở tầng DB (mọi bypass qua gateway đều làm rò dữ liệu) và role ETL có `BYPASSRLS` trên Postgres.
+3. **Dữ liệu nhạy cảm và quyền xoá**: Áp dụng **Luật 91/2025/QH15** và **NĐ 356/2025/NĐ-CP** (thay NĐ 13/2023 hết hiệu lực theo **Điều 42 NĐ 356**). **Điều 4 khoản 1 điểm k NĐ 356** xếp thông tin thẻ và lịch sử giao dịch là **dữ liệu nhạy cảm** (**khoản 2**: phân quyền hạn chế truy cập, bảo mật). Embedding gắn `customer_id`/chi nhánh suy xuất từ hành vi giao dịch vẫn giúp xác định chủ thể (**Điều 2 khoản 1** khử nhận dạng, **Điều 12 khoản 1 Luật 91** dữ liệu mã hoá vẫn là dữ liệu cá nhân), nên không coi là đã khử nhận dạng mà bảo vệ như dữ liệu nhạy cảm. Xoá đồng bộ theo `customer_id` bằng biện pháp chặn khôi phục trái phép (**Điều 4 khoản 1 điểm d**, **Điều 14 khoản 1, 3 Luật 91**): `erasure_lag_p99_s = 0.089 s` đáp ứng dư dả mốc **02 ngày làm việc phản hồi / 20 ngày thực hiện** (30 ngày nếu qua bên thứ ba; gia hạn ≤ 20 ngày) theo **Điều 5 khoản 4 NĐ 356**. Cần chạy `VACUUM`/autovacuum trên Postgres và optimizer/merge segment trên Qdrant để thu hồi dung lượng vật lý, tránh khôi phục dữ liệu đã xoá và giữ hiệu năng. Hồ sơ gian lận thuộc ngoại lệ phòng chống tội phạm (**Điều 19 khoản 1 điểm b**) hoặc lưu trữ theo luật chuyên ngành (**Điều 14 khoản 2 Luật 91**) được giữ lại trong kho lưu trữ hạn chế truy cập của Postgres và thông báo chủ thể (**Điều 14 khoản 5 Luật 91**); vector trong Qdrant chỉ giữ khi còn mục đích tra cứu trực tuyến và xoá khi hết hạn.
+4. **Vận hành theo TT 09/2020/TT-NHNN** *(chưa kiểm tra văn bản sửa đổi sau 2020)*: Vì phục vụ phê duyệt thẻ 24/7 không ngừng ngoài kế hoạch, hệ thống tối thiểu **Cấp độ 3** (**Điều 5 khoản 4 điểm c**; **Cấp độ 4** nếu ≥ 10 triệu khách theo **khoản 5 điểm b**; **khoản 7** áp dụng cấp cao nhất cho cả Postgres và Qdrant). Vector thuộc **Thông tin cá nhân** (**Điều 4 khoản 3**) và phân loại **Thông tin bí mật** (**Điều 4 khoản 4**) → bắt buộc mã hoá tạo lập/truyền/lưu (**Điều 8 khoản 3**) và DLP (**Điều 8 khoản 4**). Tuân thủ tách dev/prod và tách khởi tạo–phê duyệt (**Điều 20**); sao lưu tự động **24 giờ**, đưa ra ngoài chậm nhất **ngày làm việc kế tiếp**, diễn tập khôi phục hằng năm (**Điều 22**); DR thay thế trong **4 giờ** (**Điều 49–52**); kiểm thử an toàn trước prod và định kỳ (**Điều 37, 42**). Ghi log lưu **3 tháng trực tuyến tập trung + 1 năm sao lưu**, đồng bộ giờ, admin không sửa/xoá log của mình (**Điều 26**), kết hợp **Điều 23, 27, 30 Luật 91** & **Điều 8, 9 NĐ 356** (MFA, giám sát liên tục, báo lộ dữ liệu nhạy cảm trong **72 giờ**). Tài khoản dịch vụ gắn cá nhân chịu trách nhiệm, quản trị qua máy trung gian (**Điều 28, 30**). Vì dùng thêm Qdrant tách riêng, ngân hàng phải triển khai và kiểm toán đầy đủ toàn bộ bộ kiểm soát mã hoá, backup/DR ≤ 4 giờ, log tập trung và đồng bộ lệnh xoá 2 pha cho Qdrant.
+5. **Rollback**: Theo **Điều 41 TT 09/2020**, gắn feature flag ở dịch vụ phê duyệt thẻ để ngắt bước tra vector (quay về rule + ML bảng cũ) trong **< 1 phút**; giữ collection/snapshot song song để quay lui cấu hình index không mất dữ liệu.
+6. **Giới hạn của bằng chứng**: Cohere 100K là vector Wikipedia proxy (không phải vector giao dịch thật); PaySim và tập chi nhánh là dữ liệu mô phỏng/tổng hợp; benchmark *closed-loop* bị *coordinated omission* (đánh giá thấp đuôi so với *open-loop* thực tế); tập 95K–180K nằm gọn trong RAM (khác quy mô đĩa/DiskANN hàng chục triệu); chưa đo độ trôi phân phối khi insert; và chưa rà soát văn bản sửa đổi TT 09/2020 sau 2020.
 
 ## Ghi chú dùng AI
 
-Công cụ đã dùng, dùng vào việc gì, phần nào bạn tự kiểm lại bằng số đo: _(điền)_
+Công cụ đã dùng, dùng vào việc gì, phần nào bạn tự kiểm lại bằng số đo: Đã dùng AI để giải thích kiến trúc HNSW/IVF-RaBitQ/RLS, hỗ trợ kiểm tra công thức định luật Little và đối chiếu điều khoản trong `LEGAL_NOTES.md`; toàn bộ các bảng số liệu, đường dẫn tệp, số dòng (`results/fraud.csv`, `results/ramp.csv`, `results/sweep.csv`, `results/branch.csv`, `results/leak-20261208-001858.json`, `results/leaderboard.csv`, `results/race-2A202603526-qd-int8-20261208-002716.json`, `results/pareto.png`, `results/ramp.png`) và cấu hình `race-config.json` đều đã được đối chiếu lại trực tiếp từ kết quả đo thực tế trên máy.
